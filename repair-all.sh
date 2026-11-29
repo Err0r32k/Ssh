@@ -79,17 +79,19 @@ else warn "DNS: $DOMAIN -> $RESOLVED but this server is $MYIP (OK only if behind
 # ── 1. APT + packages ───────────────────────────────────────────────────────
 hdr "1. Packages"
 if [[ $CHECK_ONLY -eq 0 ]]; then
+    info "cleaning broken apt state (may take 1-3 min, please wait)..."
     rm -f /etc/apt/sources.list.d/*vbernat* /etc/apt/sources.list.d/haproxy.list 2>/dev/null
     sed -i '/vbernat\/haproxy/d' /etc/apt/sources.list 2>/dev/null
     dpkg --configure -a >/dev/null 2>&1
     apt-get -f install -y >/dev/null 2>&1
+    info "updating package lists..."
     apt-get update -y >/dev/null 2>&1 || warn "apt-get update reported errors"
 fi
 for pkg in openssh-server nginx haproxy dropbear netcat-openbsd curl wget dnsutils openssl python3 \
            cron jq socat lsof iptables chrony ca-certificates; do
     dpkg -s "$pkg" >/dev/null 2>&1 && continue
     if [[ $CHECK_ONLY -eq 1 ]]; then warn "package missing: $pkg"
-    elif apt-get install -y "$pkg" >/dev/null 2>&1; then ok "installed $pkg"
+    elif { info "installing $pkg ..."; apt-get install -y "$pkg" >/dev/null 2>&1; }; then ok "installed $pkg"
     else warn "could not install $pkg"; fi
 done
 ok "Package check done"
@@ -129,6 +131,7 @@ issue_cert() {
     [[ -x $ACME ]] || return 1
     $ACME --set-default-ca --server letsencrypt >/dev/null 2>&1
     systemctl stop haproxy nginx apache2 2>/dev/null     # free port 80
+    info "requesting certificate from Let's Encrypt (up to ~1 min)..."
     out=$($ACME --issue -d "$DOMAIN" --standalone -k ec-256 2>&1); local rc=$?
     # rc 2 = "domain is not due for renewal yet" -> fine, reuse the stored cert
     if [[ $rc -ne 0 && $rc -ne 2 ]]; then
@@ -240,6 +243,7 @@ grep -q 'listen_port: 10015' /usr/bin/tun.conf 2>/dev/null && grep -q 'target_po
 hdr "5b. xray"
 XRAY=/usr/local/bin/xray
 install_xray() {
+    info "downloading xray (a few MB)..."
     # 1) official installer (latest, no version pin)
     bash -c "$(wget -qO- https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install -u www-data >/dev/null 2>&1
     [[ -x $XRAY ]] && return 0
@@ -315,6 +319,7 @@ command -v httpc-export-v5 >/dev/null && ok "httpc-export-v5 available" || warn 
 # ── 7. Restart in the right order ───────────────────────────────────────────
 hdr "7. Services"
 if [[ $CHECK_ONLY -eq 0 ]]; then
+    info "restarting services in order..."
     systemctl daemon-reload; systemctl reset-failed 2>/dev/null
     for svc in ssh dropbear ws xray nginx haproxy; do
         systemctl enable "$svc" >/dev/null 2>&1
