@@ -1,0 +1,330 @@
+#!/bin/bash
+# ============================================================================
+# repair-all.sh — one-shot repair for the VPN stack on Ubuntu EC2
+# stanlley-locke/vpn_script (patched)
+#
+#   bash repair-all.sh              repair everything, then self-test
+#   bash repair-all.sh --check      diagnose only, change nothing
+#   bash repair-all.sh --domain vpn.example.com
+#
+# Safe to run any number of times. Chain it repairs and tests:
+#   client -> HAProxy :80/:443 -> Nginx :1010 -> ws :10015 -> Dropbear :143
+# ============================================================================
+set -u
+export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=a
+
+REPO="${VPN_REPO:-https://raw.githubusercontent.com/stanlley-locke/vpn_script/main/}"
+CHECK_ONLY=0
+DOMAIN_ARG=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --check) CHECK_ONLY=1 ;;
+        --domain) DOMAIN_ARG="${2:-}"; shift ;;
+        -h|--help) sed -n 2,12p "$0"; exit 0 ;;
+    esac
+    shift
+done
+
+R=$'\033[0;31m'; G=$'\033[0;32m'; Y=$'\033[1;33m'; C=$'\033[0;36m'; B=$'\033[1m'; N=$'\033[0m'
+PASS=0; WARN=0; FAIL=0
+ok()   { echo "  ${G}✔${N} $*"; PASS=$((PASS+1)); }
+warn() { echo "  ${Y}!${N} $*"; WARN=$((WARN+1)); }
+bad()  { echo "  ${R}✘${N} $*"; FAIL=$((FAIL+1)); }
+info() { echo "  ${C}→${N} $*"; }
+hdr()  { echo; echo "${B}${Y}━━━ $* ━━━${N}"; }
+
+# fix "description" command...  → runs the command unless --check
+fix() {
+    local d="$1"; shift
+    if [[ $CHECK_ONLY -eq 1 ]]; then warn "needs fix: $d"; return 1; fi
+    info "fixing: $d"
+    "$@"
+}
+
+if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then echo "Run as root:  sudo bash $0"; exit 1; fi
+
+echo "${B}VPN stack repair  $( [[ $CHECK_ONLY -eq 1 ]] && echo '(check only)' )${N}"
+
+# ── 0. Domain + public IP ───────────────────────────────────────────────────
+hdr "0. Domain / IP"
+[[ -f /root/vpn_script.env ]] && { set -a; . /root/vpn_script.env; set +a; }
+DOMAIN="${DOMAIN_ARG:-$(cat /etc/xray/domain 2>/dev/null || cat /root/domain 2>/dev/null || echo "${VPN_DOMAIN:-}")}"
+DOMAIN="$(echo "$DOMAIN" | tr -d '[:space:]')"
+if [[ -z "$DOMAIN" ]]; then
+    bad "No domain found. Re-run with:  bash $0 --domain your.domain.com"
+    exit 1
+fi
+ok "Domain: $DOMAIN"
+if [[ $CHECK_ONLY -eq 0 ]]; then
+    mkdir -p /etc/xray /etc/haproxy /etc/nginx/conf.d /etc/vpn_script /var/www/html
+    echo "$DOMAIN" > /etc/xray/domain; echo "$DOMAIN" > /root/domain
+fi
+
+get_ip() {
+    local t ip
+    t=$(curl -s -m 3 -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 60" http://169.254.169.254/latest/api/token 2>/dev/null)
+    [[ -n "$t" ]] && ip=$(curl -s -m 3 -H "X-aws-ec2-metadata-token: $t" http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null)
+    [[ -n "${ip:-}" ]] || ip=$(curl -s -m 8 ipv4.icanhazip.com 2>/dev/null)
+    [[ "${ip:-}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && echo "$ip"
+}
+MYIP="$(get_ip)"
+RESOLVED="$(dig +short A "$DOMAIN" 2>/dev/null | tail -1)"
+if [[ -z "$MYIP" ]]; then warn "Could not detect public IP"
+else ok "Public IP: $MYIP"; fi
+if [[ -z "$RESOLVED" ]]; then bad "DNS: $DOMAIN has no A record"
+elif [[ "$RESOLVED" == "$MYIP" ]]; then ok "DNS: $DOMAIN -> $RESOLVED"
+else warn "DNS: $DOMAIN -> $RESOLVED but this server is $MYIP (OK only if behind Cloudflare proxy)"; fi
+
+# ── 1. APT + packages ───────────────────────────────────────────────────────
+hdr "1. Packages"
+if [[ $CHECK_ONLY -eq 0 ]]; then
+    rm -f /etc/apt/sources.list.d/*vbernat* /etc/apt/sources.list.d/haproxy.list 2>/dev/null
+    sed -i '/vbernat\/haproxy/d' /etc/apt/sources.list 2>/dev/null
+    dpkg --configure -a >/dev/null 2>&1
+    apt-get -f install -y >/dev/null 2>&1
+    apt-get update -y >/dev/null 2>&1 || warn "apt-get update reported errors"
+fi
+for pkg in openssh-server nginx haproxy dropbear netcat-openbsd curl wget dnsutils openssl python3 \
+           cron jq socat lsof iptables chrony ca-certificates; do
+    dpkg -s "$pkg" >/dev/null 2>&1 && continue
+    if [[ $CHECK_ONLY -eq 1 ]]; then warn "package missing: $pkg"
+    elif apt-get install -y "$pkg" >/dev/null 2>&1; then ok "installed $pkg"
+    else warn "could not install $pkg"; fi
+done
+ok "Package check done"
+
+# swap (small EC2 instances run out of RAM during nginx/xray/acme)
+if ! swapon --show 2>/dev/null | grep -q .; then
+    MEM_MB=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
+    if [[ "$MEM_MB" -lt 2048 ]]; then
+        if fix "create 1GB swap (RAM ${MEM_MB}MB)" bash -c \
+            'rm -f /swapfile; dd if=/dev/zero of=/swapfile bs=1M count=1024 status=none && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile && (grep -q "^/swapfile" /etc/fstab || echo "/swapfile swap swap defaults 0 0" >> /etc/fstab)'; then
+            ok "swap enabled"; fi
+    fi
+else ok "swap present"; fi
+
+# ── 2. Certificate ──────────────────────────────────────────────────────────
+hdr "2. TLS certificate"
+CRT=/etc/xray/xray.crt; KEY=/etc/xray/xray.key
+cert_state() {
+    # echo: missing | wrongdomain | expiring | ok
+    [[ -s $CRT && -s $KEY ]] || { echo missing; return; }
+    openssl x509 -in $CRT -noout -checkend $((7*86400)) >/dev/null 2>&1 || { echo expiring; return; }
+    openssl x509 -in $CRT -noout -ext subjectAltName 2>/dev/null | grep -qi "DNS:${DOMAIN}\b" \
+        || openssl x509 -in $CRT -noout -subject 2>/dev/null | grep -qi "CN *= *${DOMAIN}" \
+        || { echo wrongdomain; return; }
+    echo ok
+}
+selfsigned() {
+    openssl req -x509 -nodes -newkey rsa:2048 -days 365 -keyout $KEY -out $CRT \
+        -subj "/CN=${DOMAIN}" -addext "subjectAltName=DNS:${DOMAIN}" >/dev/null 2>&1
+}
+issue_cert() {
+    local ACME=/root/.acme.sh/acme.sh out
+    if [[ ! -x $ACME ]]; then
+        mkdir -p /root/.acme.sh
+        wget -qO $ACME https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh && chmod +x $ACME
+    fi
+    [[ -x $ACME ]] || return 1
+    $ACME --set-default-ca --server letsencrypt >/dev/null 2>&1
+    systemctl stop haproxy nginx apache2 2>/dev/null     # free port 80
+    out=$($ACME --issue -d "$DOMAIN" --standalone -k ec-256 2>&1); local rc=$?
+    # rc 2 = "domain is not due for renewal yet" -> fine, reuse the stored cert
+    if [[ $rc -ne 0 && $rc -ne 2 ]]; then
+        if grep -qi 'rateLimited' <<<"$out"; then
+            local when; when=$(grep -oE 'retry after [0-9T:. -]+UTC' <<<"$out" | head -1)
+            warn "Let's Encrypt rate limit for $DOMAIN (${when:-wait ~7 days}). Use a NEW subdomain to issue now."
+        else
+            warn "acme.sh failed: $(tail -3 <<<"$out" | tr '\n' ' ')"
+            info "Check: A record -> $MYIP, Security Group allows TCP 80 from 0.0.0.0/0"
+        fi
+        return 1
+    fi
+    $ACME --installcert -d "$DOMAIN" --fullchainpath $CRT --keypath $KEY --ecc >/dev/null 2>&1
+}
+CS="$(cert_state)"
+case "$CS" in
+    ok) ok "Certificate valid for $DOMAIN ($(openssl x509 -in $CRT -noout -enddate | cut -d= -f2))" ;;
+    *)  warn "Certificate state: $CS"
+        if [[ $CHECK_ONLY -eq 0 ]]; then
+            if issue_cert && [[ "$(cert_state)" == ok ]]; then ok "New Let's Encrypt certificate installed"
+            elif [[ "$CS" == expiring || "$CS" == wrongdomain ]] && [[ -s $CRT ]]; then
+                warn "Keeping existing certificate (clients with TLS verify may complain)"
+            else
+                selfsigned && warn "Installed SELF-SIGNED certificate so HAProxy can start. Port 80 tunnel works; for :443 enable 'allow insecure' in the client or fix the Let's Encrypt issue."
+            fi
+        fi ;;
+esac
+if [[ $CHECK_ONLY -eq 0 && -s $CRT && -s $KEY ]]; then
+    chown root:www-data $KEY 2>/dev/null; chmod 640 $KEY
+    cat $CRT $KEY > /etc/haproxy/hap.pem; chmod 600 /etc/haproxy/hap.pem
+fi
+[[ -s /etc/haproxy/hap.pem ]] && ok "HAProxy bundle /etc/haproxy/hap.pem" || bad "Missing /etc/haproxy/hap.pem"
+
+# ── 3. Config files (HAProxy / Nginx) ───────────────────────────────────────
+hdr "3. HAProxy + Nginx config"
+getcfg() {   # getcfg <repo path> <dest>
+    [[ -s "$2" ]] && return 0
+    fix "download $2" wget -qO "$2" "${REPO}$1" && [[ -s "$2" ]]
+}
+getcfg ubuntu/haproxy.cfg      /etc/haproxy/haproxy.cfg
+getcfg ubuntu/xray.conf        /etc/nginx/conf.d/xray.conf
+getcfg ubuntu/decoy.conf       /etc/nginx/conf.d/decoy.conf
+getcfg ubuntu/subscription.conf /etc/nginx/conf.d/subscription.conf
+if [[ ! -s /etc/nginx/nginx.conf ]] || ! grep -q 'conf.d/xray.conf' /etc/nginx/nginx.conf; then
+    fix "restore /etc/nginx/nginx.conf" bash -c "wget -qO /tmp/nginx.conf.new '${REPO}ubuntu/nginx.conf' && [[ -s /tmp/nginx.conf.new ]] && cp /tmp/nginx.conf.new /etc/nginx/nginx.conf"
+fi
+[[ -f /etc/nginx/conf.d/cloudflare-ips.conf ]] || { [[ $CHECK_ONLY -eq 0 ]] && echo 'set_real_ip_from 127.0.0.1;' > /etc/nginx/conf.d/cloudflare-ips.conf; }
+# Domain currently written into the configs (placeholder 'xxx' or an old domain)
+OLD=$(grep -m1 -oE 'server_name +[^; ]+' /etc/nginx/conf.d/xray.conf 2>/dev/null | awk '{print $2}')
+for f in /etc/haproxy/haproxy.cfg /etc/nginx/conf.d/xray.conf /etc/nginx/conf.d/decoy.conf; do
+    [[ -f "$f" ]] || continue
+    if grep -q 'xxx' "$f"; then
+        fix "replace placeholder 'xxx' in $f" sed -i "s/xxx/${DOMAIN}/g" "$f" && ok "$f domain set"
+    elif [[ -n "$OLD" && "$OLD" != "_" && "$OLD" != "$DOMAIN" ]] && grep -q "$OLD" "$f"; then
+        fix "switch $f from $OLD to $DOMAIN" sed -i "s/${OLD//./\\.}/${DOMAIN}/g" "$f" && ok "$f now uses $DOMAIN"
+    fi
+done
+mkdir -p /run/haproxy /var/lib/haproxy
+if ! command -v haproxy >/dev/null; then bad "haproxy not installed"
+elif haproxy -c -f /etc/haproxy/haproxy.cfg >/tmp/hap-check.log 2>&1; then ok "haproxy config valid"
+else bad "haproxy config invalid:"; sed 's/^/      /' /tmp/hap-check.log | head -8; fi
+if ! command -v nginx >/dev/null; then bad "nginx not installed"
+elif nginx -t >/tmp/nginx-check.log 2>&1; then ok "nginx config valid"
+else bad "nginx config invalid:"; sed 's/^/      /' /tmp/nginx-check.log | head -8; fi
+
+# ── 4. SSH daemons ──────────────────────────────────────────────────────────
+hdr "4. OpenSSH (22) + Dropbear (143, 109)"
+touch /etc/kyt.txt 2>/dev/null
+DB=/etc/default/dropbear
+if [[ ! -s $DB ]] || ! grep -q '^DROPBEAR_PORT=143' $DB || ! grep -q '^NO_START=0' $DB; then
+    fix "write $DB" bash -c "wget -qO $DB '${REPO}ubuntu/dropbear.conf' && [[ -s $DB ]] || printf 'NO_START=0\nDROPBEAR_PORT=143\nDROPBEAR_EXTRA_ARGS=\"-p 109\"\nDROPBEAR_BANNER=\"/etc/kyt.txt\"\nDROPBEAR_RECEIVE_WINDOW=65536\n' > $DB"
+fi
+# sshd: drop duplicate Banner lines, then validate before restart
+if [[ $CHECK_ONLY -eq 0 ]]; then
+    n=$(grep -c '^Banner /etc/kyt.txt' /etc/ssh/sshd_config 2>/dev/null || echo 0)
+    if [[ "$n" -gt 1 ]]; then
+        awk '!(/^Banner \/etc\/kyt.txt/ && seen++)' /etc/ssh/sshd_config > /tmp/sshd_config.new && cp /tmp/sshd_config.new /etc/ssh/sshd_config
+        info "removed duplicate Banner lines"
+    fi
+fi
+if ! command -v sshd >/dev/null; then bad "sshd not installed"
+elif sshd -t 2>/tmp/sshd-check.log; then ok "sshd config valid"
+else bad "sshd config invalid: $(head -2 /tmp/sshd-check.log)"; fi
+if grep -rqiE '^\s*PasswordAuthentication\s+no' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/ 2>/dev/null; then
+    info "OpenSSH :22 is key-only (good for admin). Tunnel users log in via Dropbear :143/:109."
+fi
+
+# ── 5. ws (WebSocket -> SSH bridge) ─────────────────────────────────────────
+hdr "5. ws bridge (10015 -> Dropbear 143)"
+[[ -x /usr/bin/ws ]] || fix "download /usr/bin/ws" bash -c "wget -qO /usr/bin/ws '${REPO}ubuntu/ws' && chmod +x /usr/bin/ws"
+[[ -s /usr/bin/tun.conf ]] || fix "download /usr/bin/tun.conf" wget -qO /usr/bin/tun.conf "${REPO}ubuntu/tun.conf"
+[[ -f /etc/systemd/system/ws.service ]] || fix "install ws.service" wget -qO /etc/systemd/system/ws.service "${REPO}ubuntu/ws.service"
+[[ -x /usr/bin/ws && -s /usr/bin/tun.conf ]] && ok "ws binary + tun.conf present" || bad "ws binary or tun.conf missing"
+grep -q 'listen_port: 10015' /usr/bin/tun.conf 2>/dev/null && grep -q 'target_port: 143' /usr/bin/tun.conf 2>/dev/null \
+    && ok "tun.conf maps 10015 -> 143" || warn "tun.conf does not map 10015 -> 143"
+
+# ── 6. Helper commands (fixes 'httpc-export-v5: command not found') ─────────
+hdr "6. Helper commands"
+if [[ $CHECK_ONLY -eq 0 ]]; then
+    for pair in "httpcustom-export-v5:httpcustom-export-v5.sh" "httpcustom-export:httpcustom-export.sh" \
+                "reload-stack:reload-stack.sh" "cert-renew:cert-renew.sh" "repair-all:repair-all.sh"; do
+        dst="/usr/local/sbin/${pair%%:*}"; src="scripts/${pair##*:}"
+        [[ -x "$dst" ]] || { wget -qO "$dst" "${REPO}${src}" 2>/dev/null && chmod +x "$dst"; }
+    done
+    [[ -x /usr/local/sbin/httpcustom-export-v5 ]] && ln -sf /usr/local/sbin/httpcustom-export-v5 /usr/local/sbin/httpc-export-v5
+    [[ -x /usr/local/sbin/httpcustom-export ]] && ln -sf /usr/local/sbin/httpcustom-export /usr/local/sbin/httpc-export
+    # cert-renew from older installs set key to 600, which breaks nginx/xray reading it
+    sed -i 's|chmod 600 /etc/xray/xray.key|chown root:www-data /etc/xray/xray.key; chmod 640 /etc/xray/xray.key|' /usr/local/sbin/cert-renew 2>/dev/null
+fi
+command -v httpc-export-v5 >/dev/null && ok "httpc-export-v5 available" || warn "httpc-export-v5 not installed (use: httpcustom-export)"
+
+# ── 7. Restart in the right order ───────────────────────────────────────────
+hdr "7. Services"
+if [[ $CHECK_ONLY -eq 0 ]]; then
+    systemctl daemon-reload; systemctl reset-failed 2>/dev/null
+    for svc in ssh dropbear ws xray nginx haproxy; do
+        systemctl enable "$svc" >/dev/null 2>&1
+        systemctl restart "$svc" >/dev/null 2>&1
+        [[ "$svc" == ws ]] && sleep 1
+    done
+    sleep 3
+fi
+for svc in ssh dropbear ws xray nginx haproxy; do
+    if systemctl is-active --quiet "$svc"; then ok "$svc running"
+    else
+        bad "$svc NOT running"
+        journalctl -u "$svc" -n 4 --no-pager 2>/dev/null | sed 's/^/      /'
+    fi
+done
+
+# ── 8. Listening ports ──────────────────────────────────────────────────────
+hdr "8. Listening ports"
+LISTEN=$(ss -tlnH 2>/dev/null)
+for spec in "22:OpenSSH" "80:HAProxy" "443:HAProxy" "143:Dropbear" "109:Dropbear" "1010:Nginx WS" "10015:ws bridge" "81:Nginx decoy"; do
+    p=${spec%%:*}; n=${spec#*:}
+    if grep -qE "[:.]${p}\s" <<<"$LISTEN"; then ok "port $p  ($n)"
+    else bad "port $p NOT listening ($n)"; fi
+done
+
+# ── 9. End-to-end self test ─────────────────────────────────────────────────
+hdr "9. End-to-end test (local)"
+E2E=$(python3 -I - "$DOMAIN" <<'PY' 2>&1
+import socket, sys
+d = sys.argv[1]
+def ws(port):
+    s = socket.create_connection(("127.0.0.1", port), timeout=6)
+    s.sendall(("GET / HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" % d).encode())
+    s.settimeout(6)
+    first = s.recv(4096).decode("latin-1", "replace")
+    status = first.split("\r\n", 1)[0]
+    banner = ""
+    if " 101 " in status:
+        rest = first.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in first else ""
+        banner = rest
+        if "SSH-" not in banner:
+            try: banner += s.recv(256).decode("latin-1", "replace")
+            except Exception: pass
+    s.close()
+    return status, banner.strip()
+try:
+    st, bn = ws(80)
+    print("PORT80|%s|%s" % (st, bn[:40]))
+except Exception as e:
+    print("PORT80|ERR %s|" % e)
+PY
+)
+IFS='|' read -r _ E2E_STATUS E2E_BANNER <<<"$E2E"
+if [[ "$E2E_STATUS" == *" 101 "* && "$E2E_BANNER" == SSH-* ]]; then
+    ok "WebSocket :80 -> 101 and SSH banner received ($E2E_BANNER)"
+elif [[ "$E2E_STATUS" == *" 101 "* ]]; then
+    warn "WebSocket :80 gave 101 but no SSH banner (Dropbear :143 not answering through ws)"
+else
+    bad "WebSocket :80 -> ${E2E_STATUS:-no response}"
+    case "$E2E_STATUS" in
+        *502*) info "502 = nginx cannot reach ws on :10015 -> check: journalctl -u ws -n 20" ;;
+        *400*) info "400 = request not treated as WebSocket -> check HAProxy/nginx logs" ;;
+    esac
+fi
+if timeout 8 openssl s_client -connect 127.0.0.1:443 -servername "$DOMAIN" </dev/null 2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
+    ok "TLS :443 handshake works (SNI $DOMAIN)"
+else bad "TLS :443 handshake failed"; fi
+if [[ -n "$MYIP" ]]; then
+    if timeout 6 bash -c "echo > /dev/tcp/${MYIP}/80" 2>/dev/null; then ok "Public IP $MYIP:80 reachable from the instance"
+    else info "Could not self-connect to $MYIP:80 (normal on some setups) — verify from your phone"; fi
+fi
+
+# ── Summary ─────────────────────────────────────────────────────────────────
+echo
+echo "${B}━━━ Summary ━━━${N}  ${G}${PASS} ok${N}  ${Y}${WARN} warn${N}  ${R}${FAIL} fail${N}"
+cat <<EOF
+
+${B}AWS Security Group (Inbound)${N} must allow:  TCP 22 (your IP), 80, 443, 81, 8080, 8880, 1194
+${B}HTTP Custom / client settings (your own server)${N}
+  SSH Host : ${DOMAIN}        Port: 80  (or 443 + SSL, SNI ${DOMAIN})
+  Payload  : GET / HTTP/1.1[crlf]Host: ${DOMAIN}[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]
+  Proxy    : none         User/Pass: an account made with  menu → 01
+EOF
+[[ $FAIL -eq 0 ]] && echo "${G}All good.${N}" || echo "${R}Some checks failed — send me the lines marked ✘.${N}"
+exit $(( FAIL > 0 ))
