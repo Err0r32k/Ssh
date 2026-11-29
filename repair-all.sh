@@ -186,6 +186,17 @@ for f in /etc/haproxy/haproxy.cfg /etc/nginx/conf.d/xray.conf /etc/nginx/conf.d/
         fix "switch $f from $OLD to $DOMAIN" sed -i "s/${OLD//./\\.}/${DOMAIN}/g" "$f" && ok "$f now uses $DOMAIN"
     fi
 done
+# HAProxy's own HTTP parser answers "400 Bad request" to WebSocket upgrades that a TCP
+# frontend hands to an HTTP-mode backend. Nginx already does all HTTP work, so make the
+# backend a plain TCP pipe (keeps send-proxy to nginx :1010).
+if sed -n '/^backend backend_ws/,/^backend backend_grpc/p' /etc/haproxy/haproxy.cfg 2>/dev/null | grep -qE 'mode http|option forwardfor'; then
+    if [[ $CHECK_ONLY -eq 1 ]]; then warn "needs fix: backend_ws is in HTTP mode (causes 400 on WebSocket)"
+    else
+        cp /etc/haproxy/haproxy.cfg "/etc/haproxy/haproxy.cfg.bak.$(date +%s)"
+        sed -i '/^backend backend_ws/,/^backend backend_grpc/{s/mode http/mode tcp/;/option forwardfor/d}' /etc/haproxy/haproxy.cfg
+        ok "backend_ws switched to TCP mode (fixes 400 on :80/:443 WebSocket)"
+    fi
+fi
 mkdir -p /run/haproxy /var/lib/haproxy
 if ! command -v haproxy >/dev/null; then bad "haproxy not installed"
 elif haproxy -c -f /etc/haproxy/haproxy.cfg >/tmp/hap-check.log 2>&1; then ok "haproxy config valid"
@@ -224,6 +235,67 @@ hdr "5. ws bridge (10015 -> Dropbear 143)"
 [[ -x /usr/bin/ws && -s /usr/bin/tun.conf ]] && ok "ws binary + tun.conf present" || bad "ws binary or tun.conf missing"
 grep -q 'listen_port: 10015' /usr/bin/tun.conf 2>/dev/null && grep -q 'target_port: 143' /usr/bin/tun.conf 2>/dev/null \
     && ok "tun.conf maps 10015 -> 143" || warn "tun.conf does not map 10015 -> 143"
+
+# ── 5b. xray binary + service unit ──────────────────────────────────────────
+hdr "5b. xray"
+XRAY=/usr/local/bin/xray
+install_xray() {
+    # 1) official installer (latest, no version pin)
+    bash -c "$(wget -qO- https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install -u www-data >/dev/null 2>&1
+    [[ -x $XRAY ]] && return 0
+    # 2) direct release download
+    local d; d=$(mktemp -d)
+    wget -qO "$d/x.zip" https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip \
+        && unzip -qo "$d/x.zip" -d "$d" 2>/dev/null || return 1
+    install -m 755 "$d/xray" $XRAY || return 1
+    mkdir -p /usr/local/share/xray
+    cp -f "$d"/geoip.dat "$d"/geosite.dat /usr/local/share/xray/ 2>/dev/null
+    rm -rf "$d"
+}
+if [[ -x $XRAY ]]; then ok "xray binary: $($XRAY version 2>/dev/null | head -1)"
+else
+    if [[ $CHECK_ONLY -eq 1 ]]; then bad "xray binary missing ($XRAY)"
+    elif install_xray; then ok "xray installed: $($XRAY version 2>/dev/null | head -1)"
+    else bad "could not install xray (no internet to github.com?)"; fi
+fi
+# The unit written by the original installer starts without a [Unit] header (systemd ignores
+# those lines), and the official installer may replace it with one pointing elsewhere.
+if [[ ! -f /etc/systemd/system/xray.service ]] || ! head -1 /etc/systemd/system/xray.service | grep -q '^\[Unit\]' \
+   || ! grep -q '/etc/xray/config.json' /etc/systemd/system/xray.service; then
+    if [[ $CHECK_ONLY -eq 1 ]]; then warn "needs fix: xray.service unit"
+    else
+        rm -rf /etc/systemd/system/xray.service.d
+        cat > /etc/systemd/system/xray.service <<'UNIT'
+[Unit]
+Description=Xray Service
+Documentation=https://github.com/XTLS/Xray-core
+After=network.target nss-lookup.target
+
+[Service]
+User=www-data
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ExecStart=/usr/local/bin/xray run -config /etc/xray/config.json
+Restart=on-failure
+RestartPreventExitStatus=23
+LimitNPROC=10000
+LimitNOFILE=1000000
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+        systemctl daemon-reload; ok "xray.service rewritten"
+    fi
+fi
+if [[ $CHECK_ONLY -eq 0 ]]; then
+    mkdir -p /var/log/xray; touch /var/log/xray/access.log /var/log/xray/error.log
+    chown -R www-data:www-data /var/log/xray
+fi
+if [[ -x $XRAY && -s /etc/xray/config.json ]]; then
+    if XT=$($XRAY run -test -config /etc/xray/config.json 2>&1); then ok "xray config valid"
+    else bad "xray config invalid: $(tail -3 <<<"$XT" | tr '\n' ' ')"; fi
+fi
 
 # ── 6. Helper commands (fixes 'httpc-export-v5: command not found') ─────────
 hdr "6. Helper commands"
@@ -304,7 +376,7 @@ else
     bad "WebSocket :80 -> ${E2E_STATUS:-no response}"
     case "$E2E_STATUS" in
         *502*) info "502 = nginx cannot reach ws on :10015 -> check: journalctl -u ws -n 20" ;;
-        *400*) info "400 = request not treated as WebSocket -> check HAProxy/nginx logs" ;;
+        *400*) info "400 from HAProxy -> run:  echo \"show errors\" | socat stdio /run/haproxy/admin.sock | head -20" ;;
     esac
 fi
 if timeout 8 openssl s_client -connect 127.0.0.1:443 -servername "$DOMAIN" </dev/null 2>/dev/null | grep -q 'BEGIN CERTIFICATE'; then
